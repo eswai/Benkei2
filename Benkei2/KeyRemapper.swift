@@ -3,16 +3,83 @@ import Carbon
 import AppKit
 
 class KeyRemapper {
+    enum TapState: Equatable {
+        case stopped
+        case waitingForPermission
+        case running
+        case relaunching
+        case failed
+    }
+
+    static let relaunchArgument = "--relaunch-after-permission"
+    static let accessibilitySettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+    private static let hasBeenTrustedKey = "AccessibilityHasBeenTrustedOnce"
+    private static let legacyLaunchDefaultKey = "LaunchAtLoginDefaultApplied"
+
     static let shared = KeyRemapper()
     static let statusChangedNotification = Notification.Name("KeyRemapperStatusChanged")
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var permissionPollTimer: Timer?
+    private var hasPromptedAccessibility = false
+    private var hasAttemptedStalePermissionReset = false
+    private(set) var stalePermissionResetFailed = false
+    private var tapRetryCount = 0
+    private static let maxTapRetriesAfterPermission = 3
+    var tapRetryDelay: TimeInterval = 0.3
+
+    /// テスト用に差し替え可能なシステム依存
+    var isAccessibilityTrustedProvider: () -> Bool = { AXIsProcessTrusted() }
+    var promptAccessibilityProvider: () -> Bool = {
+        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+    }
+    var hasPreviousTrustedSessionProvider: () -> Bool = {
+        let defaults = UserDefaults.standard
+        return defaults.bool(forKey: KeyRemapper.hasBeenTrustedKey)
+            || defaults.bool(forKey: KeyRemapper.legacyLaunchDefaultKey)
+    }
+    var markTrustedSessionProvider: () -> Void = {
+        UserDefaults.standard.set(true, forKey: KeyRemapper.hasBeenTrustedKey)
+    }
+    var resetAccessibilityPermissionProvider: () -> Bool = {
+        KeyRemapper.resetAccessibilityPermissionViaTccutil()
+    }
+    var createEventTapProvider: () -> CFMachPort? = {
+        let eventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        return CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: CGEventMask(eventMask),
+            callback: { (_, type, event, _) -> Unmanaged<CGEvent>? in
+                return KeyRemapper.shared.handle(event: event, type: type)
+            },
+            userInfo: nil
+        )
+    }
+    var relaunchAppProvider: () -> Void = { KeyRemapper.relaunchCurrentApp() }
+    var isRelaunchedAfterPermission: Bool = CommandLine.arguments.contains(KeyRemapper.relaunchArgument)
+
+    private(set) var tapState: TapState = .stopped {
+        didSet {
+            if oldValue != tapState {
+                NotificationCenter.default.post(name: KeyRemapper.statusChangedNotification, object: nil)
+            }
+        }
+    }
+
     private(set) var isEnabled: Bool = true {
         didSet {
             if oldValue != isEnabled {
                 NotificationCenter.default.post(name: KeyRemapper.statusChangedNotification, object: nil)
             }
         }
+    }
+
+    /// 実際にキー入力を変換できる稼働状態かどうか
+    var isActive: Bool {
+        tapState == .running && isEnabled
     }
     private var ng: Naginata
     private var pressedKeys: Set<Int> = []
@@ -24,9 +91,13 @@ class KeyRemapper {
     private var hjbuf: Int = -1 // かなオン同時押し判定用のバッファ
     private var lastMode: String = "" // 前回のイベント時の日英モード
 
-    private init() {
+    private convenience init() {
         // かな変換設定はアプリバンドル同梱の Naginata.yaml のみを使う。
-        ng = KeyRemapper.loadNaginata()
+        self.init(naginata: KeyRemapper.loadNaginata())
+    }
+
+    init(naginata: Naginata) {
+        self.ng = naginata
     }
 
     private static func loadNaginata() -> Naginata {
@@ -69,45 +140,175 @@ class KeyRemapper {
 
     func start() {
         guard eventTap == nil else { return }
-        let eventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
-        eventTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: CGEventMask(eventMask), callback: { (proxy, type, event, refcon) -> Unmanaged<CGEvent>? in
-            return KeyRemapper.shared.handle(event: event, type: type)
-        }, userInfo: nil)
-        if let eventTap = eventTap {
-            runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, eventTap, 0)
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
-            CGEvent.tapEnable(tap: eventTap, enable: true)
-        } else {
-            // アクセシビリティ権限がないとタップを作成できない。
-            // 権限ダイアログを表示し、付与されるまでポーリングして自動でリトライする。
-            print("Failed to create event tap")
-            requestAccessibilityAndRetry()
-        }
-    }
 
-    private func requestAccessibilityAndRetry() {
-        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        let trusted = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-        guard !trusted else {
-            start()
+        // 権限がない状態で CGEvent.tapCreate を呼ぶと TCC 状態が不整合になりやすいため、
+        // 先にアクセシビリティ権限を確認する。
+        if isAccessibilityTrustedProvider() {
+            stopPermissionPolling()
+            activateEventTap()
             return
         }
-        // 権限付与を待って再試行する（プロンプト表示は初回のみ）
-        pollAccessibilityAndStart()
+
+        tapState = .waitingForPermission
+
+        // 以前稼働していたのに未許可になっている場合は、バージョンアップ等による
+        // 古い TCC エントリ（見た目はオンでも無効な状態）が残っている可能性が高い。
+        // 先に古いエントリをリセットしてからプロンプトを出すことで、新しいバイナリを
+        // システム設定の一覧にクリーンに再登録する。
+        if !hasAttemptedStalePermissionReset && hasPreviousTrustedSessionProvider() {
+            hasAttemptedStalePermissionReset = true
+            stalePermissionResetFailed = !resetAccessibilityPermissionProvider()
+        }
+
+        // 初回のみプロンプト API を呼ぶことで、システム設定の「アクセシビリティ」一覧に
+        // Benkei2 を自動登録させる（すでに許可されていれば即座にタップ作成へ進む）。
+        if !hasPromptedAccessibility {
+            hasPromptedAccessibility = true
+            if promptAccessibilityProvider() {
+                stopPermissionPolling()
+                activateEventTap()
+                return
+            }
+        }
+
+        startPermissionPolling()
     }
 
-    private func pollAccessibilityAndStart() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self = self, self.eventTap == nil else { return }
-            if AXIsProcessTrusted() {
-                self.start()
+    /// ユーザーの明示的な再試行操作からやり直す
+    func retryStart() {
+        stopPermissionPolling()
+        tapRetryCount = 0
+        isRelaunchedAfterPermission = false
+        start()
+    }
+
+    /// 古いアクセシビリティ権限エントリをリセットして再登録を促す
+    @discardableResult
+    func resetPermissionAndRetry() -> Bool {
+        stopPermissionPolling()
+        let succeeded = resetAccessibilityPermissionProvider()
+        hasAttemptedStalePermissionReset = true
+        stalePermissionResetFailed = !succeeded
+        hasPromptedAccessibility = false
+        tapRetryCount = 0
+        isRelaunchedAfterPermission = false
+        start()
+        return succeeded
+    }
+
+    private static func resetAccessibilityPermissionViaTccutil() -> Bool {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
+            return false
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "Accessibility", bundleID]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            NSLog("Failed to reset Accessibility TCC entry via tccutil: \(error)")
+            return false
+        }
+    }
+
+    /// システム設定の「プライバシーとセキュリティ > アクセシビリティ」を開く
+    func openAccessibilitySettings() {
+        if !hasPromptedAccessibility {
+            hasPromptedAccessibility = true
+            _ = promptAccessibilityProvider()
+        }
+        NSWorkspace.shared.open(Self.accessibilitySettingsURL)
+    }
+
+    private func startPermissionPolling() {
+        guard permissionPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.checkPermissionAndActivateIfTrusted()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        permissionPollTimer = timer
+    }
+
+    private func stopPermissionPolling() {
+        permissionPollTimer?.invalidate()
+        permissionPollTimer = nil
+    }
+
+    /// テストからも直接呼び出せるポーリング1回分の判定
+    func checkPermissionAndActivateIfTrusted() {
+        guard eventTap == nil, tapState == .waitingForPermission else {
+            stopPermissionPolling()
+            return
+        }
+        if isAccessibilityTrustedProvider() {
+            stopPermissionPolling()
+            tapRetryCount = 0
+            activateEventTap()
+        }
+    }
+
+    private func activateEventTap() {
+        guard eventTap == nil else { return }
+
+        if let createdTap = createEventTapProvider() {
+            eventTap = createdTap
+            runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, createdTap, 0)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+            CGEvent.tapEnable(tap: createdTap, enable: true)
+            tapRetryCount = 0
+            stalePermissionResetFailed = false
+            markTrustedSessionProvider()
+            tapState = .running
+            return
+        }
+
+        // 権限許可直後は TCC 反映にわずかな遅延がある場合があるため数回リトライする
+        if tapRetryCount < Self.maxTapRetriesAfterPermission {
+            tapRetryCount += 1
+            if tapRetryDelay <= 0 {
+                activateEventTap()
             } else {
-                self.pollAccessibilityAndStart()
+                DispatchQueue.main.asyncAfter(deadline: .now() + tapRetryDelay) { [weak self] in
+                    self?.activateEventTap()
+                }
+            }
+            return
+        }
+
+        // それでも作成できない場合は OS 仕様上プロセス再起動が必要。
+        // 無限再起動を防ぐため、すでに再起動済みのプロセスでは failed に遷移する。
+        if !isRelaunchedAfterPermission {
+            tapState = .relaunching
+            relaunchAppProvider()
+        } else {
+            tapState = .failed
+        }
+    }
+
+    private static func relaunchCurrentApp() {
+        let bundleURL = Bundle.main.bundleURL
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = [relaunchArgument]
+
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: configuration) { _, error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    NSLog("Failed to relaunch Benkei2: \(error)")
+                    KeyRemapper.shared.tapState = .failed
+                } else {
+                    NSApp.terminate(nil)
+                }
             }
         }
     }
 
     func stop() {
+        stopPermissionPolling()
         if let eventTap = eventTap, let runLoopSource = runLoopSource {
             CGEvent.tapEnable(tap: eventTap, enable: false)
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
@@ -115,6 +316,7 @@ class KeyRemapper {
             self.eventTap = nil
             self.runLoopSource = nil
         }
+        tapState = .stopped
     }
 
     private func getCurrentInputMode() -> String {

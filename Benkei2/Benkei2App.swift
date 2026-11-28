@@ -40,28 +40,48 @@ enum LaunchAtLogin {
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
+    private var permissionMenuItem: NSMenuItem?
+    private var permissionSeparatorItem: NSMenuItem?
     private var toggleMenuItem: NSMenuItem?
     private var launchAtLoginMenuItem: NSMenuItem?
+    private let onboardingWindowController = OnboardingWindowController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
         NotificationCenter.default.addObserver(self, selector: #selector(remapperStatusChanged(_:)), name: KeyRemapper.statusChangedNotification, object: nil)
 
-        LaunchAtLogin.applyDefaultIfNeeded()
-
         // Status bar icon initialization
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         configureStatusMenu()
-        updateStatusBarIcon()
 
         // Start key remapping
         KeyRemapper.shared.start()
+        refreshRemapperUI()
+
+        switch KeyRemapper.shared.tapState {
+        case .running:
+            LaunchAtLogin.applyDefaultIfNeeded()
+        case .failed:
+            onboardingWindowController.show()
+        case .waitingForPermission:
+            // 自動リセットに失敗した場合のみ手動削除手順を案内するためウィンドウを表示する。
+            // 通常時は OS 標準の権限ダイアログが表示されるため二重表示を避ける。
+            if KeyRemapper.shared.stalePermissionResetFailed {
+                onboardingWindowController.show()
+            }
+        case .stopped, .relaunching:
+            break
+        }
     }
 
     @objc func toggleEnabled() {
         KeyRemapper.shared.toggleEnabled()
         refreshRemapperUI()
+    }
+
+    @objc func openPermissionSetup() {
+        onboardingWindowController.show()
     }
 
     @objc func toggleLaunchAtLogin() {
@@ -71,7 +91,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateStatusBarIcon() {
         if let button = statusItem.button {
-            let imageName = KeyRemapper.shared.isEnabled ? "Benkei_active" : "Benkei_inactive"
+            let imageName = KeyRemapper.shared.isActive ? "Benkei_active" : "Benkei_inactive"
             button.image = NSImage(named: imageName)
             button.image?.isTemplate = true
         }
@@ -79,26 +99,63 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func configureStatusMenu() {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
+
+        let permissionItem = NSMenuItem(title: "⚠️ アクセシビリティ権限が必要です…", action: #selector(openPermissionSetup), keyEquivalent: "")
+        permissionItem.target = self
+        permissionMenuItem = permissionItem
+        menu.addItem(permissionItem)
+
+        let permissionSeparator = NSMenuItem.separator()
+        permissionSeparatorItem = permissionSeparator
+        menu.addItem(permissionSeparator)
+
         let toggleItem = NSMenuItem(title: "薙刀式かな入力", action: #selector(toggleEnabled), keyEquivalent: "")
         toggleItem.target = self
-        toggleItem.state = KeyRemapper.shared.isEnabled ? .on : .off
         toggleMenuItem = toggleItem
         menu.addItem(toggleItem)
+
         let launchItem = NSMenuItem(title: "ログイン時に起動", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self
         launchItem.state = LaunchAtLogin.isEnabled ? .on : .off
         launchAtLoginMenuItem = launchItem
         menu.addItem(launchItem)
+
         menu.addItem(NSMenuItem.separator())
+
         let quitItem = NSMenuItem(title: "終了", action: #selector(terminate), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+
         statusItem.menu = menu
+        refreshRemapperUI()
     }
 
     private func refreshRemapperUI() {
-        toggleMenuItem?.state = KeyRemapper.shared.isEnabled ? .on : .off
+        let state = KeyRemapper.shared.tapState
+        let isRunning = (state == .running)
+
+        switch state {
+        case .running:
+            permissionMenuItem?.isHidden = true
+            permissionSeparatorItem?.isHidden = true
+        case .relaunching:
+            permissionMenuItem?.title = "権限を反映するため再起動中…"
+            permissionMenuItem?.isHidden = false
+            permissionSeparatorItem?.isHidden = false
+        case .failed:
+            permissionMenuItem?.title = "⚠️ キー入力の監視を開始できません…"
+            permissionMenuItem?.isHidden = false
+            permissionSeparatorItem?.isHidden = false
+        case .waitingForPermission, .stopped:
+            permissionMenuItem?.title = "⚠️ アクセシビリティ権限が必要です…"
+            permissionMenuItem?.isHidden = false
+            permissionSeparatorItem?.isHidden = false
+        }
+
+        toggleMenuItem?.isEnabled = isRunning
+        toggleMenuItem?.state = KeyRemapper.shared.isActive ? .on : .off
         updateStatusBarIcon()
     }
 
@@ -114,6 +171,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func remapperStatusChanged(_ notification: Notification) {
         DispatchQueue.main.async {
             self.refreshRemapperUI()
+            if KeyRemapper.shared.tapState == .running {
+                LaunchAtLogin.applyDefaultIfNeeded()
+                self.refreshLaunchAtLoginUI()
+            } else if KeyRemapper.shared.tapState == .failed {
+                self.onboardingWindowController.show()
+            }
         }
     }
 

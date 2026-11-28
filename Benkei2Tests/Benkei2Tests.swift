@@ -227,4 +227,173 @@ struct Benkei2Tests {
         #expect(ng.isNaginata(kc: kVK_Return))
         #expect(!ng.isNaginata(kc: kVK_Tab))
     }
+
+    // MARK: - 初回権限チェックとイベントタップ起動フロー
+
+    @Test func testPermissionWaitDoesNotCreateEventTapBeforeTrusted() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var promptCount = 0
+        var tapCreateCount = 0
+        var resetCount = 0
+        remapper.hasPreviousTrustedSessionProvider = { false }
+        remapper.resetAccessibilityPermissionProvider = {
+            resetCount += 1
+            return true
+        }
+        remapper.isAccessibilityTrustedProvider = { false }
+        remapper.promptAccessibilityProvider = {
+            promptCount += 1
+            return false
+        }
+        remapper.createEventTapProvider = {
+            tapCreateCount += 1
+            return nil
+        }
+
+        remapper.start()
+
+        #expect(resetCount == 0)
+        #expect(promptCount == 1)
+        #expect(tapCreateCount == 0)
+        #expect(remapper.tapState == .waitingForPermission)
+        #expect(!remapper.isActive)
+    }
+
+    @Test func testStalePermissionAutoResetsBeforePromptWhenPreviouslyTrusted() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var events: [String] = []
+        remapper.hasPreviousTrustedSessionProvider = { true }
+        remapper.isAccessibilityTrustedProvider = { false }
+        remapper.resetAccessibilityPermissionProvider = {
+            events.append("reset")
+            return true
+        }
+        remapper.promptAccessibilityProvider = {
+            events.append("prompt")
+            return false
+        }
+
+        remapper.start()
+
+        #expect(events == ["reset", "prompt"])
+        #expect(!remapper.stalePermissionResetFailed)
+        #expect(remapper.tapState == .waitingForPermission)
+    }
+
+    @Test func testResetPermissionAndRetryResetsAndReprompts() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var events: [String] = []
+        remapper.hasPreviousTrustedSessionProvider = { false }
+        remapper.isAccessibilityTrustedProvider = { false }
+        remapper.resetAccessibilityPermissionProvider = {
+            events.append("reset")
+            return true
+        }
+        remapper.promptAccessibilityProvider = {
+            events.append("prompt")
+            return false
+        }
+
+        remapper.start()
+        #expect(events == ["prompt"])
+
+        let succeeded = remapper.resetPermissionAndRetry()
+        #expect(succeeded)
+        #expect(events == ["prompt", "reset", "prompt"])
+        #expect(remapper.tapState == .waitingForPermission)
+    }
+
+    @Test func testPermissionGrantedActivatesTapWithoutRelaunch() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var trusted = false
+        var tapCreateCount = 0
+        var relaunchCount = 0
+        var markedTrusted = false
+
+        remapper.hasPreviousTrustedSessionProvider = { false }
+        remapper.markTrustedSessionProvider = { markedTrusted = true }
+        remapper.isAccessibilityTrustedProvider = { trusted }
+        remapper.promptAccessibilityProvider = { false }
+        remapper.createEventTapProvider = {
+            tapCreateCount += 1
+            return CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, nil, nil)
+        }
+        remapper.relaunchAppProvider = {
+            relaunchCount += 1
+        }
+
+        remapper.start()
+        #expect(remapper.tapState == .waitingForPermission)
+        #expect(tapCreateCount == 0)
+        #expect(!markedTrusted)
+
+        trusted = true
+        remapper.checkPermissionAndActivateIfTrusted()
+
+        #expect(tapCreateCount == 1)
+        #expect(relaunchCount == 0)
+        #expect(markedTrusted)
+        #expect(remapper.tapState == .running)
+        #expect(remapper.isActive)
+    }
+
+    @Test func testTapCreationFailureTriggersRelaunchOnce() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var tapCreateCount = 0
+        var relaunchCount = 0
+
+        remapper.tapRetryDelay = 0
+        remapper.isRelaunchedAfterPermission = false
+        remapper.isAccessibilityTrustedProvider = { true }
+        remapper.createEventTapProvider = {
+            tapCreateCount += 1
+            return nil
+        }
+        remapper.relaunchAppProvider = {
+            relaunchCount += 1
+        }
+
+        remapper.start()
+
+        #expect(tapCreateCount == 4) // 初回 + リトライ3回
+        #expect(relaunchCount == 1)
+        #expect(remapper.tapState == .relaunching)
+        #expect(!remapper.isActive)
+    }
+
+    @Test func testTapCreationFailureAfterRelaunchStopsAtFailed() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var tapCreateCount = 0
+        var relaunchCount = 0
+
+        remapper.tapRetryDelay = 0
+        remapper.isRelaunchedAfterPermission = true
+        remapper.isAccessibilityTrustedProvider = { true }
+        remapper.createEventTapProvider = {
+            tapCreateCount += 1
+            return nil
+        }
+        remapper.relaunchAppProvider = {
+            relaunchCount += 1
+        }
+
+        remapper.start()
+
+        #expect(tapCreateCount == 4)
+        #expect(relaunchCount == 0)
+        #expect(remapper.tapState == .failed)
+        #expect(!remapper.isActive)
+    }
 }
