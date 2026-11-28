@@ -12,7 +12,7 @@ class Naginata {
 
     let NGDIC: [(Set<Int>, Set<Int>, [[String: String]])]
 
-    let NGSHIFT: [Set<Int>] = [
+    let NGSHIFT: [[Int]] = [
         [kVK_ANSI_D, kVK_ANSI_F], [kVK_ANSI_C, kVK_ANSI_V], [kVK_ANSI_J, kVK_ANSI_K], [kVK_ANSI_M, kVK_ANSI_Comma],
         [kVK_Space], [kVK_Return], [kVK_ANSI_F], [kVK_ANSI_V], [kVK_ANSI_J], [kVK_ANSI_M]
     ]
@@ -77,21 +77,23 @@ class Naginata {
         // ぎょあう　ぎょう x
         // どか どが x 先にFがc/oされてJが残される
         for rs in NGSHIFT {
+            let rsSet = Set(rs)
             let rskc = rs + nginput.last!
             // rskc.append(kc)
             // じょじょ よを先に押すと連続シフトしない x
             // Falseにすると、がる が　がある になる x
-            if !rs.contains(kc) && !rs.isSubset(of: Set(nginput.last!)) && rs.isSubset(of: pressedKeys) && numberOfMatches(keys: rskc) > 0 {
+            if !rsSet.contains(kc) && !rsSet.isSubset(of: Set(nginput.last!)) && rsSet.isSubset(of: pressedKeys) && numberOfMatches(keys: rskc) > 0 {
                 nginput[nginput.count - 1] = rskc
                 break
             }
         }
 
-        if nginput.count > 1 || numberOfCandidates(keys: nginput.first!) == 1 {
-            return ngType(keys: nginput.removeFirst())
+        var r: [[String: String]] = []
+        while nginput.count > 1 || (nginput.count == 1 && numberOfCandidates(keys: nginput[0]) == 1) {
+            r.append(contentsOf: ngType(keys: nginput.removeFirst()))
         }
 
-        return []
+        return r
     }
 
     func ngRelease(kc: Int) -> [[String: String]] {
@@ -104,8 +106,11 @@ class Naginata {
                 r.append(contentsOf: ngType(keys: nginput.removeFirst()))
             }
         } else {
-            nginput.append([])
-            if nginput.count > 0 && numberOfCandidates(keys: nginput.first!) == 1 {
+            // 直前の未確定打鍵と後続の打鍵を切り分ける（空配列が重複しないようにする）
+            if let last = nginput.last, !last.isEmpty {
+                nginput.append([])
+            }
+            if let first = nginput.first, !first.isEmpty, numberOfCandidates(keys: first) == 1 {
                 r.append(contentsOf: ngType(keys: nginput.removeFirst()))
             }
         }

@@ -1162,8 +1162,8 @@
   douji: [I]
   output: "{vk1Csc079}"
   type:
-    - tap: Kana
-    - tap: Kana
+    - tap: JIS_Kana
+    - tap: JIS_Kana
 - mae: [D, F]
   douji: [O]
   output: "{Del}"
@@ -1353,8 +1353,8 @@
   douji: [I]
   output: "{vk1Csc079}"
   type:
-    - tap: Kana
-    - tap: Kana
+    - tap: JIS_Kana
+    - tap: JIS_Kana
 - mae: [C, V]
   douji: [O]
   output: ^v

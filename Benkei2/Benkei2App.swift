@@ -16,6 +16,9 @@ enum LaunchAtLogin {
                 if SMAppService.mainApp.status != .enabled {
                     try SMAppService.mainApp.register()
                 }
+                if SMAppService.mainApp.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
             } else {
                 if SMAppService.mainApp.status == .enabled {
                     try SMAppService.mainApp.unregister()
@@ -35,7 +38,7 @@ enum LaunchAtLogin {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     private var toggleMenuItem: NSMenuItem?
     private var launchAtLoginMenuItem: NSMenuItem?
@@ -76,6 +79,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func configureStatusMenu() {
         let menu = NSMenu()
+        menu.delegate = self
         let toggleItem = NSMenuItem(title: "薙刀式かな入力", action: #selector(toggleEnabled), keyEquivalent: "")
         toggleItem.target = self
         toggleItem.state = KeyRemapper.shared.isEnabled ? .on : .off
@@ -100,6 +104,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshLaunchAtLoginUI() {
         launchAtLoginMenuItem?.state = LaunchAtLogin.isEnabled ? .on : .off
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshRemapperUI()
+        refreshLaunchAtLoginUI()
     }
 
     @objc private func remapperStatusChanged(_ notification: Notification) {

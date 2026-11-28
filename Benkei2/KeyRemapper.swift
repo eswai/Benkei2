@@ -92,13 +92,17 @@ class KeyRemapper {
             start()
             return
         }
-        // 権限付与を待って再試行する
+        // 権限付与を待って再試行する（プロンプト表示は初回のみ）
+        pollAccessibilityAndStart()
+    }
+
+    private func pollAccessibilityAndStart() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self = self, self.eventTap == nil else { return }
             if AXIsProcessTrusted() {
                 self.start()
             } else {
-                self.requestAccessibilityAndRetry()
+                self.pollAccessibilityAndStart()
             }
         }
     }
@@ -176,10 +180,6 @@ class KeyRemapper {
             // このkeyUpはここで素通しされ、なぎなたの押下状態が残り続ける
             // （Fを押したままShiftを押してFを離す等）。取りこぼす前に捨てる。
             resetAllState()
-            if mode == "ja" {
-                postKeyEvent(keyCode: originalKeyCode, keyDown: (type == .keyDown))
-                return nil
-            }
             return Unmanaged.passRetained(event)
         }
 
@@ -217,10 +217,16 @@ class KeyRemapper {
         if mode == "en" {
             if type == .keyDown {
                 if hjbuf == -1 {
-                    if kanaOnKeys.contains(originalKeyCode) {
+                    if !keyRepeat && kanaOnKeys.contains(originalKeyCode) {
                         hjbuf = originalKeyCode
                         return nil
                     }
+                } else if keyRepeat && hjbuf == originalKeyCode {
+                    // 保留中のH/Jが長押しでキーリピートに入った。
+                    // 保留分のkeyDownを1回流して保留を解除し、以降のリピートはOSイベントを素通しする。
+                    postKeyEvent(keyCode: hjbuf, keyDown: true)
+                    hjbuf = -1
+                    return Unmanaged.passRetained(event)
                 } else {
                     if hjbuf + originalKeyCode == kanaOnKeys[0] + kanaOnKeys[1] {
                         // HJ同時押し成立。かなモードへ切り替える
@@ -309,25 +315,25 @@ class KeyRemapper {
 
     private func updateModifierFlags(for key: Int, isPress: Bool) {
         switch key {
-        case kVK_Shift:
+        case kVK_Shift, kVK_RightShift:
             if isPress {
                 currentModifierFlags.insert(.maskShift)
             } else {
                 currentModifierFlags.remove(.maskShift)
             }
-        case kVK_Control:
+        case kVK_Control, kVK_RightControl:
             if isPress {
                 currentModifierFlags.insert(.maskControl)
             } else {
                 currentModifierFlags.remove(.maskControl)
             }
-        case kVK_Command:
+        case kVK_Command, kVK_RightCommand:
             if isPress {
                 currentModifierFlags.insert(.maskCommand)
             } else {
                 currentModifierFlags.remove(.maskCommand)
             }
-        case kVK_Option:
+        case kVK_Option, kVK_RightOption:
             if isPress {
                 currentModifierFlags.insert(.maskAlternate)
             } else {
@@ -376,11 +382,11 @@ class KeyRemapper {
                     // 未変換を確定
                     tapKey(keyCode: kVK_JIS_Eisu)
                     
-                    // Unicode文字を送信
-                    for scalar in value.unicodeScalars {
-                        let uniChar = UniChar(scalar.value)
-                        postUnicodeEvent(unicodeString: [uniChar], keyDown: true)
-                        postUnicodeEvent(unicodeString: [uniChar], keyDown: false)
+                    // Unicode文字を送信（サロゲートペアを含む文字もUTF-16コード単位で安全に送出する）
+                    for ch in value {
+                        let utf16 = Array(String(ch).utf16)
+                        postUnicodeEvent(unicodeString: utf16, keyDown: true)
+                        postUnicodeEvent(unicodeString: utf16, keyDown: false)
                     }
                     
                     // 日本語入力へ切り替え
@@ -401,8 +407,8 @@ class KeyRemapper {
     
     private func handleToggleShortcut(for keyCode: Int, flags: CGEventFlags, type: CGEventType) -> Bool {
         guard type == .keyDown else { return false }
-        let usesShiftControl = flags.contains(.maskShift) && flags.contains(.maskControl)
-        guard usesShiftControl else { return false }
+        let modifierMask: CGEventFlags = [.maskShift, .maskControl, .maskCommand, .maskAlternate]
+        guard flags.intersection(modifierMask) == [.maskShift, .maskControl] else { return false }
         switch keyCode {
         case kVK_ANSI_1:
             setEnabled(true)

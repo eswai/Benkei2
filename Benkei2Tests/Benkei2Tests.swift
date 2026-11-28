@@ -57,6 +57,59 @@ struct Benkei2Tests {
         #expect(Naginata(filePath: "/nonexistent/Naginata.yaml") == nil)
     }
 
+    @Test func testUnknownKeyInYamlReturnsNil() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+        let badInputPath = tempDir.appendingPathComponent("bad_input_\(UUID().uuidString).yaml")
+        let badActionPath = tempDir.appendingPathComponent("bad_action_\(UUID().uuidString).yaml")
+        defer {
+            try? FileManager.default.removeItem(at: badInputPath)
+            try? FileManager.default.removeItem(at: badActionPath)
+        }
+
+        let badInputYaml = """
+        - mae: []
+          douji: [NonExistentKey]
+          type:
+            - tap: A
+        """
+        try badInputYaml.write(to: badInputPath, atomically: true, encoding: .utf8)
+        #expect(Naginata(filePath: badInputPath.path) == nil)
+
+        let badActionYaml = """
+        - mae: []
+          douji: [J]
+          type:
+            - tap: Kana
+        """
+        try badActionYaml.write(to: badActionPath, atomically: true, encoding: .utf8)
+        #expect(Naginata(filePath: badActionPath.path) == nil)
+    }
+
+    @Test func testAllBundledActionsReferenceKnownKeys() async throws {
+        let ng = try Benkei2Tests.loadNaginata()
+        let keyModes: Set<String> = ["tap", "press", "release"]
+        let validModes: Set<String> = ["tap", "press", "release", "repeat", "reset", "character", "unmatch"]
+
+        for (_, _, actions) in ng.NGDIC {
+            for action in actions {
+                for (mode, value) in action {
+                    #expect(validModes.contains(mode), "未知のアクション種別: \(mode)")
+                    if keyModes.contains(mode) {
+                        #expect(NaginataReader.keyCodeMap[value] != nil, "未定義キー名: \(value)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func testReconversionEditModeUsesJISKana() async throws {
+        let ng = try Benkei2Tests.loadNaginata()
+
+        // 再変換 (D + F 前置 + I / C + V 前置 + I)
+        #expect(chord(ng, [kVK_ANSI_D, kVK_ANSI_F, kVK_ANSI_I]) == [["tap": "JIS_Kana"], ["tap": "JIS_Kana"]])
+        #expect(chord(ng, [kVK_ANSI_C, kVK_ANSI_V, kVK_ANSI_I]) == [["tap": "JIS_Kana"], ["tap": "JIS_Kana"]])
+    }
+
     // MARK: - 単打
 
     @Test func testBasicKeyPress() async throws {
@@ -79,6 +132,25 @@ struct Benkei2Tests {
 
         // の (Space + J)
         #expect(chord(ng, [kVK_Space, kVK_ANSI_J]) == [["tap": "N"], ["tap": "O"]])
+    }
+
+    @Test func testContinuousShiftFlushesWithoutEmptyBufferLag() async throws {
+        let ng = try Benkei2Tests.loadNaginata()
+
+        // Space押下したまま V (候補が Space+V と Space+V+M の2つ) → K を連続シフト
+        _ = ng.ngPress(kc: kVK_Space)
+        _ = ng.ngPress(kc: kVK_ANSI_V)
+        _ = ng.ngRelease(kc: kVK_ANSI_V)
+        let onKPress = ng.ngPress(kc: kVK_ANSI_K)
+
+        // K押下時点で Space+V (、) と Space+K (も) の両方が即確定しバッファが空になる
+        #expect(onKPress == [["tap": "Comma"], ["tap": "Return"], ["tap": "M"], ["tap": "O"]])
+        #expect(ng.nginput.isEmpty)
+
+        _ = ng.ngRelease(kc: kVK_ANSI_K)
+        _ = ng.ngRelease(kc: kVK_Space)
+        #expect(ng.nginput.isEmpty)
+        #expect(ng.pressedKeys.isEmpty)
     }
 
     // MARK: - 同時押し

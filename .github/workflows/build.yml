@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
 
 jobs:
   build:
@@ -18,15 +21,14 @@ jobs:
         with:
           xcode-version: latest
 
+      - name: Run unit tests
+        run: |
+          xcodebuild test -project Benkei2.xcodeproj -scheme Benkei2 -only-testing:Benkei2Tests -derivedDataPath build
+
       - name: Build app
         run: |
           xcodebuild -project Benkei2.xcodeproj -scheme Benkei2 -configuration Release -derivedDataPath build
 
-      - name: Code sign the app (if needed)
-        run: |
-          # Remove quarantine attributes that prevent execution
-          find build/Build/Products/Release/Benkei2.app -type f -exec xattr -d com.apple.quarantine {} \; 2>/dev/null || true
-          
       - name: Create distributable package
         run: |
           mkdir -p output
@@ -46,21 +48,19 @@ jobs:
 
           インストール手順:
           1. このzipファイルをApplicationsフォルダまたはお好みの場所に展開してください
-          2. アプリケーションを実行するには:
+          2. ターミナルで以下のコマンドを実行し、隔離属性を外してください:
+             xattr -dr com.apple.quarantine /path/to/Benkei2.app
+          3. アプリケーションを実行するには:
              - Benkei2.appをダブルクリック、または
              - Benkei2.appが直接開かない場合はrun-benkei2.shをダブルクリック
-          
+
           注意: macOSがセキュリティ警告を表示する場合は、以下の手順を実行してください:
-          1. システム環境設定 > セキュリティとプライバシー を開く
+          1. システム設定 > プライバシーとセキュリティ を開く
           2. Benkei2に対して「このまま開く」をクリック
-          
-          または、ターミナルで以下のコマンドを実行してください:
-          xattr -d com.apple.quarantine /path/to/Benkei2.app
 
           初回実行時にはアクセシビリティの許可が必要です。以下の手順に従ってください:
-          1. システム環境設定 > セキュリティとプライバシー > プライバシー タブを開く
-          2. 左側のリストから「アクセシビリティ」を選択
-          3. 右側のリストにBenkei2.appが表示されていることを確認し、チェックボックスをオンにする
+          1. システム設定 > プライバシーとセキュリティ > アクセシビリティ を開く
+          2. リストのBenkei2のトグルスイッチをオンにする
           EOF
           
       - name: Create zip package

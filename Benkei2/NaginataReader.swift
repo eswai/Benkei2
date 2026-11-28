@@ -18,12 +18,51 @@ struct NaginataCommand: Decodable {
         let maeStrings = try container.decode([String].self, forKey: .mae)
         let doujiStrings = try container.decode([String].self, forKey: .douji)
         
-        // キーコードに変換
-        self.mae = maeStrings.compactMap { NaginataReader.keyCodeMap[$0] }
-        self.douji = doujiStrings.compactMap { NaginataReader.keyCodeMap[$0] }
+        // キーコードに変換（未定義キー名はサイレントに落とさずエラーにする）
+        self.mae = try maeStrings.map { name in
+            guard let code = NaginataReader.keyCodeMap[name] else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .mae,
+                    in: container,
+                    debugDescription: "Unknown key name in mae: \(name)"
+                )
+            }
+            return code
+        }
+        self.douji = try doujiStrings.map { name in
+            guard let code = NaginataReader.keyCodeMap[name] else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .douji,
+                    in: container,
+                    debugDescription: "Unknown key name in douji: \(name)"
+                )
+            }
+            return code
+        }
         
-        // typeの変換処理を追加
-        self.type = try container.decode([[String: String]].self, forKey: .type)
+        // typeの変換処理と検証
+        let decodedType = try container.decode([[String: String]].self, forKey: .type)
+        let keyActionModes: Set<String> = ["tap", "press", "release"]
+        let validModes: Set<String> = ["tap", "press", "release", "repeat", "reset", "character", "unmatch"]
+        for action in decodedType {
+            for (mode, value) in action {
+                guard validModes.contains(mode) else {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .type,
+                        in: container,
+                        debugDescription: "Unknown action mode in type: \(mode)"
+                    )
+                }
+                if keyActionModes.contains(mode) && NaginataReader.keyCodeMap[value] == nil {
+                    throw DecodingError.dataCorruptedError(
+                        forKey: .type,
+                        in: container,
+                        debugDescription: "Unknown key name in type.\(mode): \(value)"
+                    )
+                }
+            }
+        }
+        self.type = decodedType
     }
 }
 
@@ -185,19 +224,6 @@ class NaginataReader {
         } catch {
             print("Error decoding YAML: \(error)")
             return nil
-        }
-    }
-    
-    static func parseCommands(from path: String) {
-        guard let commands = readNaginataFile(path: path) else {
-            print("Failed to read Naginata file")
-            return
-        }
-        
-        for command in commands {
-            print("Mae: \(command.mae)")
-            print("Douji: \(command.douji)")
-            print("Type: \(command.type)")
         }
     }
 }
