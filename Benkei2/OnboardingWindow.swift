@@ -4,6 +4,8 @@ import AppKit
 final class OnboardingViewModel: ObservableObject {
     @Published var tapState: KeyRemapper.TapState
     @Published var resetFailed: Bool
+    @Published var hasScopedPermissionOnly: Bool
+    @Published var permissionModel: AccessibilityPermissionModel
     private var observer: NSObjectProtocol?
     private var autoCloseWorkItem: DispatchWorkItem?
     var onAutoClose: (() -> Void)?
@@ -11,6 +13,8 @@ final class OnboardingViewModel: ObservableObject {
     init() {
         self.tapState = KeyRemapper.shared.tapState
         self.resetFailed = KeyRemapper.shared.stalePermissionResetFailed
+        self.hasScopedPermissionOnly = KeyRemapper.shared.hasScopedPermissionOnly
+        self.permissionModel = KeyRemapper.shared.permissionModel
         observer = NotificationCenter.default.addObserver(
             forName: KeyRemapper.statusChangedNotification,
             object: nil,
@@ -32,6 +36,8 @@ final class OnboardingViewModel: ObservableObject {
         let wasRunning = (tapState == .running)
         tapState = newState
         resetFailed = KeyRemapper.shared.stalePermissionResetFailed
+        hasScopedPermissionOnly = KeyRemapper.shared.hasScopedPermissionOnly
+        permissionModel = KeyRemapper.shared.permissionModel
 
         if newState == .running && !wasRunning {
             scheduleAutoClose()
@@ -95,7 +101,7 @@ struct OnboardingView: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 460)
     }
 
     @ViewBuilder
@@ -103,34 +109,81 @@ struct OnboardingView: View {
         switch viewModel.tapState {
         case .waitingForPermission, .stopped:
             VStack(alignment: .leading, spacing: 10) {
-                Text("キー入力を薙刀式に変換するには、システム設定の「プライバシーとセキュリティ」→「アクセシビリティ」で Benkei2 をオンにしてください。")
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text("許可すると自動で有効になります（手動での再起動は不要です）。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if viewModel.resetFailed {
-                    Text("アップデート等で古い権限が残っている場合は、システム設定で Benkei2 を「−」ボタンで一度削除してから追加し直してください。")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
+                if viewModel.permissionModel.requiresManualOnboarding {
+                    Text("キー入力を薙刀式に変換するには、システム設定の「プライバシーとセキュリティ」→「\(viewModel.permissionModel.settingsPaneName)」で Benkei2 を許可してください。")
                         .fixedSize(horizontal: false, vertical: true)
+
+                    if viewModel.hasScopedPermissionOnly {
+                        Text("現在は一部のアプリのみ許可されています。すべてのアプリで薙刀式を使うには、システム設定で Benkei2 を選択して左下の「−」で削除し、再度「+」から追加して「システム保護を上書き」を選択してください。")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("1. 下の「システム設定を開く」をクリック")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("2. 一覧左下の「+」から Benkei2 を追加（「最近の要求」または「アプリを選択…」）")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("3. 「システム保護を上書き」をクリック")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("4. すべての確認項目で「OK」を押し、「システムとアプリの保護の上書きを許可」をクリックして認証")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.callout)
+                    }
+
+                    Text("許可すると自動で有効になります（手動での再起動は不要です）。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if viewModel.resetFailed {
+                        Text("アップデート等で古い権限が残っている場合は、システム設定で Benkei2 を選択して「−」で削除してから、「+」で追加し直してください。")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("「\(viewModel.permissionModel.settingsPaneName)」の許可を待っています…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 4)
                 } else {
-                    Text("すでにオンになっているのに動かない場合は、古い設定が残っている可能性があります。「権限をリセット」をお試しください。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("キー入力を薙刀式に変換するには、システム設定の「プライバシーとセキュリティ」→「\(viewModel.permissionModel.settingsPaneName)」で Benkei2 をオンにしてください。")
                         .fixedSize(horizontal: false, vertical: true)
-                }
 
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("アクセシビリティの許可を待っています…")
+                    Text("許可すると自動で有効になります（手動での再起動は不要です）。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if viewModel.resetFailed {
+                        Text("アップデート等で古い権限が残っている場合は、システム設定で Benkei2 を「−」ボタンで一度削除してから追加し直してください。")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("すでにオンになっているのに動かない場合は、古い設定が残っている可能性があります。「権限をリセット」をお試しください。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("「\(viewModel.permissionModel.settingsPaneName)」の許可を待っています…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 4)
                 }
-                .padding(.top, 4)
             }
 
         case .relaunching:
@@ -166,10 +219,17 @@ struct OnboardingView: View {
                     Text("キー入力の監視を開始できませんでした")
                         .font(.headline)
                 }
-                Text("システム設定の「プライバシーとセキュリティ」→「アクセシビリティ」に古い Benkei2 の設定が残っている可能性があります。「権限をリセット」で再登録するか、システム設定で Benkei2 を「−」で一度削除してから追加し直してください。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                if viewModel.permissionModel.requiresManualOnboarding {
+                    Text("システム設定の「プライバシーとセキュリティ」→「\(viewModel.permissionModel.settingsPaneName)」で、Benkei2 に「このMac全体とすべてのアプリを制御します」と表示されているか確認してください。古い設定や一部アプリのみの許可が残っている場合は、「権限をリセット」するか一度「−」で削除してから「+」で追加し直し、「システム保護を上書き」を選択してください。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("システム設定の「プライバシーとセキュリティ」→「\(viewModel.permissionModel.settingsPaneName)」に古い Benkei2 の設定が残っている可能性があります。「権限をリセット」で再登録するか、システム設定で Benkei2 を「−」で一度削除してから追加し直してください。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -228,7 +288,8 @@ final class OnboardingWindowController {
 
         if let window = window {
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+            NSApp.activate()
             return
         }
 
@@ -238,7 +299,7 @@ final class OnboardingWindowController {
         let hostingController = NSHostingController(rootView: contentView)
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 240),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 240),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -250,7 +311,8 @@ final class OnboardingWindowController {
         self.window = window
 
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        NSApp.activate()
     }
 
     func close() {

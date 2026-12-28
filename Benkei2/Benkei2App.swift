@@ -59,19 +59,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeyRemapper.shared.start()
         refreshRemapperUI()
 
-        switch KeyRemapper.shared.tapState {
-        case .running:
+        if KeyRemapper.shared.tapState == .running {
             LaunchAtLogin.applyDefaultIfNeeded()
-        case .failed:
+        } else if KeyRemapper.shared.shouldShowOnboardingOnLaunch {
             onboardingWindowController.show()
-        case .waitingForPermission:
-            // 自動リセットに失敗した場合のみ手動削除手順を案内するためウィンドウを表示する。
-            // 通常時は OS 標準の権限ダイアログが表示されるため二重表示を避ける。
-            if KeyRemapper.shared.stalePermissionResetFailed {
-                onboardingWindowController.show()
-            }
-        case .stopped, .relaunching:
-            break
         }
     }
 
@@ -97,12 +88,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private var permissionRequiredMenuTitle: String {
+        switch KeyRemapper.shared.permissionModel {
+        case .legacyAccessibility:
+            return "⚠️ アクセシビリティ権限が必要です…"
+        case .deviceControlAndDataAccess, .systemAndAppProtectionOverride:
+            return "⚠️ キー入力の許可が必要です…"
+        }
+    }
+
     private func configureStatusMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
 
-        let permissionItem = NSMenuItem(title: "⚠️ アクセシビリティ権限が必要です…", action: #selector(openPermissionSetup), keyEquivalent: "")
+        let permissionItem = NSMenuItem(title: permissionRequiredMenuTitle, action: #selector(openPermissionSetup), keyEquivalent: "")
         permissionItem.target = self
         permissionMenuItem = permissionItem
         menu.addItem(permissionItem)
@@ -149,7 +149,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             permissionMenuItem?.isHidden = false
             permissionSeparatorItem?.isHidden = false
         case .waitingForPermission, .stopped:
-            permissionMenuItem?.title = "⚠️ アクセシビリティ権限が必要です…"
+            permissionMenuItem?.title = permissionRequiredMenuTitle
             permissionMenuItem?.isHidden = false
             permissionSeparatorItem?.isHidden = false
         }

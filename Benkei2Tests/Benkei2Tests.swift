@@ -243,6 +243,7 @@ struct Benkei2Tests {
             return true
         }
         remapper.isAccessibilityTrustedProvider = { false }
+        remapper.isAnyAccessibilityTrustedProvider = { false }
         remapper.promptAccessibilityProvider = {
             promptCount += 1
             return false
@@ -268,6 +269,7 @@ struct Benkei2Tests {
         var events: [String] = []
         remapper.hasPreviousTrustedSessionProvider = { true }
         remapper.isAccessibilityTrustedProvider = { false }
+        remapper.isAnyAccessibilityTrustedProvider = { false }
         remapper.resetAccessibilityPermissionProvider = {
             events.append("reset")
             return true
@@ -291,6 +293,7 @@ struct Benkei2Tests {
         var events: [String] = []
         remapper.hasPreviousTrustedSessionProvider = { false }
         remapper.isAccessibilityTrustedProvider = { false }
+        remapper.isAnyAccessibilityTrustedProvider = { false }
         remapper.resetAccessibilityPermissionProvider = {
             events.append("reset")
             return true
@@ -321,6 +324,7 @@ struct Benkei2Tests {
         remapper.hasPreviousTrustedSessionProvider = { false }
         remapper.markTrustedSessionProvider = { markedTrusted = true }
         remapper.isAccessibilityTrustedProvider = { trusted }
+        remapper.isAnyAccessibilityTrustedProvider = { trusted }
         remapper.promptAccessibilityProvider = { false }
         remapper.createEventTapProvider = {
             tapCreateCount += 1
@@ -395,5 +399,122 @@ struct Benkei2Tests {
         #expect(relaunchCount == 0)
         #expect(remapper.tapState == .failed)
         #expect(!remapper.isActive)
+    }
+
+    @Test func testPermissionModelByOSVersion() async throws {
+        let macOS15 = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS15) == .legacyAccessibility)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS15).settingsPaneName == "アクセシビリティ")
+        #expect(!AccessibilityPermissionModel.forOSVersion(macOS15).requiresManualOnboarding)
+
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 2, patchVersion: 0)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS26) == .legacyAccessibility)
+
+        let macOS27_0 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS27_0) == .deviceControlAndDataAccess)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS27_0).settingsPaneName == "デバイスの制御とデータへのアクセス")
+        #expect(!AccessibilityPermissionModel.forOSVersion(macOS27_0).requiresManualOnboarding)
+
+        let macOS27_2 = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS27_2) == .deviceControlAndDataAccess)
+
+        let macOS27_3 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS27_3) == .systemAndAppProtectionOverride)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS27_3).settingsPaneName == "システムとアプリの保護の上書き")
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS27_3).requiresManualOnboarding)
+
+        let macOS28 = OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)
+        #expect(AccessibilityPermissionModel.forOSVersion(macOS28) == .systemAndAppProtectionOverride)
+    }
+
+    @Test func testShouldShowOnboardingOnLaunchForMacOS27_3() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        remapper.permissionModel = .systemAndAppProtectionOverride
+        remapper.hasPreviousTrustedSessionProvider = { false }
+        remapper.isAccessibilityTrustedProvider = { false }
+        remapper.isAnyAccessibilityTrustedProvider = { false }
+        remapper.promptAccessibilityProvider = { false }
+
+        remapper.start()
+
+        #expect(remapper.tapState == .waitingForPermission)
+        #expect(remapper.shouldShowOnboardingOnLaunch)
+
+        // macOS 26以前では通常時（リセット失敗なし）はOSダイアログに任せるため自動表示しない
+        remapper.permissionModel = .legacyAccessibility
+        #expect(!remapper.shouldShowOnboardingOnLaunch)
+    }
+
+    @Test func testScopedPermissionOnlyDetectedAndClearsWhenFullOverrideGranted() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var fullTrusted = false
+        var anyTrusted = true
+        var resetCount = 0
+        var tapCreateCount = 0
+
+        remapper.permissionModel = .systemAndAppProtectionOverride
+        remapper.hasPreviousTrustedSessionProvider = { true }
+        remapper.isAccessibilityTrustedProvider = { fullTrusted }
+        remapper.isAnyAccessibilityTrustedProvider = { anyTrusted }
+        remapper.resetAccessibilityPermissionProvider = {
+            resetCount += 1
+            return true
+        }
+        remapper.promptAccessibilityProvider = { false }
+        remapper.createEventTapProvider = {
+            tapCreateCount += 1
+            return CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, nil, nil)
+        }
+
+        remapper.start()
+
+        // 一部アプリのみの許可（「アプリを選択」）では自動リセットもタップ作成も行わず待機する
+        #expect(resetCount == 0)
+        #expect(tapCreateCount == 0)
+        #expect(remapper.hasScopedPermissionOnly)
+        #expect(remapper.tapState == .waitingForPermission)
+        #expect(remapper.shouldShowOnboardingOnLaunch)
+
+        // 「システム保護を上書き」に切り替わると即座に有効化する
+        fullTrusted = true
+        anyTrusted = true
+        remapper.checkPermissionAndActivateIfTrusted()
+
+        #expect(!remapper.hasScopedPermissionOnly)
+        #expect(tapCreateCount == 1)
+        #expect(remapper.tapState == .running)
+    }
+
+    @Test func testOpenAccessibilitySettingsRepromptsOnMacOS27_3() async throws {
+        let remapper = KeyRemapper(naginata: Naginata())
+        defer { remapper.stop() }
+
+        var promptCount = 0
+        var openedURLs: [URL] = []
+
+        remapper.permissionModel = .systemAndAppProtectionOverride
+        remapper.settingsRepromptDelay = 0
+        remapper.hasPreviousTrustedSessionProvider = { false }
+        remapper.isAccessibilityTrustedProvider = { false }
+        remapper.isAnyAccessibilityTrustedProvider = { false }
+        remapper.promptAccessibilityProvider = {
+            promptCount += 1
+            return false
+        }
+        remapper.openURLProvider = { url in
+            openedURLs.append(url)
+            return true
+        }
+
+        remapper.start()
+        #expect(promptCount == 1)
+
+        remapper.openAccessibilitySettings()
+        #expect(promptCount == 2)
+        #expect(openedURLs == [KeyRemapper.accessibilitySettingsURL])
     }
 }

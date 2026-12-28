@@ -2,6 +2,47 @@ import Cocoa
 import Carbon
 import AppKit
 
+/// macOS バージョンごとの権限設定 UI・許可フローの違いを表すモデル
+enum AccessibilityPermissionModel: Equatable {
+    /// macOS 26以前: 「アクセシビリティ」（OS標準ダイアログあり・トグルで許可）
+    case legacyAccessibility
+    /// macOS 27.0〜27.2: 「デバイスの制御とデータへのアクセス」（OS標準ダイアログあり・トグルで許可）
+    case deviceControlAndDataAccess
+    /// macOS 27.3以降: 「システムとアプリの保護の上書き」（OS標準ダイアログなし・「+」から手動追加し「システム保護を上書き」を選択）
+    case systemAndAppProtectionOverride
+
+    static func forOSVersion(_ version: OperatingSystemVersion) -> Self {
+        if version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3) {
+            return .systemAndAppProtectionOverride
+        } else if version.majorVersion == 27 {
+            return .deviceControlAndDataAccess
+        } else {
+            return .legacyAccessibility
+        }
+    }
+
+    static var current: Self {
+        forOSVersion(ProcessInfo.processInfo.operatingSystemVersion)
+    }
+
+    /// システム設定「プライバシーとセキュリティ」内の該当項目名
+    var settingsPaneName: String {
+        switch self {
+        case .legacyAccessibility:
+            return "アクセシビリティ"
+        case .deviceControlAndDataAccess:
+            return "デバイスの制御とデータへのアクセス"
+        case .systemAndAppProtectionOverride:
+            return "システムとアプリの保護の上書き"
+        }
+    }
+
+    /// OS 標準の権限要求ダイアログが表示されない（アプリ側の案内と手動追加が必要）かどうか
+    var requiresManualOnboarding: Bool {
+        self == .systemAndAppProtectionOverride
+    }
+}
+
 class KeyRemapper {
     enum TapState: Equatable {
         case stopped
@@ -24,16 +65,52 @@ class KeyRemapper {
     private var hasPromptedAccessibility = false
     private var hasAttemptedStalePermissionReset = false
     private(set) var stalePermissionResetFailed = false
+    /// macOS 27.3以降で「アプリを選択」（一部アプリのみ）で許可されており、Mac全体の制御（システム保護を上書き）が未許可の状態
+    private(set) var hasScopedPermissionOnly = false {
+        didSet {
+            if oldValue != hasScopedPermissionOnly {
+                NotificationCenter.default.post(name: KeyRemapper.statusChangedNotification, object: nil)
+            }
+        }
+    }
     private var tapRetryCount = 0
     private static let maxTapRetriesAfterPermission = 3
     var tapRetryDelay: TimeInterval = 0.3
+    var settingsRepromptDelay: TimeInterval = 0.5
+    var permissionModel: AccessibilityPermissionModel = .current
 
     /// テスト用に差し替え可能なシステム依存
-    var isAccessibilityTrustedProvider: () -> Bool = { AXIsProcessTrusted() }
+    /// macOS 27.3以降では「アプリを選択」だけの部分許可でも AXIsProcessTrusted() が true を返すため、
+    /// CGEventTap に必要な全体許可（システム保護を上書き）を明示的に確認する。
+    var isAccessibilityTrustedProvider: () -> Bool = {
+        if #available(macOS 27.3, *) {
+            let options: [String: Any] = [
+                kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications as String
+            ]
+            return AXIsProcessTrustedWithOptions(options as CFDictionary)
+        }
+        return AXIsProcessTrusted()
+    }
+    /// 一部アプリのみの許可（「アプリを選択」）を検知するための補助チェック
+    var isAnyAccessibilityTrustedProvider: () -> Bool = { AXIsProcessTrusted() }
     var promptAccessibilityProvider: () -> Bool = {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        if #available(macOS 27.3, *) {
+            let options: [String: Any] = [
+                promptKey: true,
+                kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications as String
+            ]
+            let trusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
+            if !trusted {
+                // macOS 27.3ではダイアログは出ないが、PostEvent 要求も合わせて登録することで
+                // システム設定の「+」→「最近の要求」にアプリを表示させやすくする。
+                _ = CGRequestPostEventAccess()
+            }
+            return trusted
+        }
         return AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
     }
+    var openURLProvider: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     var hasPreviousTrustedSessionProvider: () -> Bool = {
         let defaults = UserDefaults.standard
         return defaults.bool(forKey: KeyRemapper.hasBeenTrustedKey)
@@ -80,6 +157,22 @@ class KeyRemapper {
     /// 実際にキー入力を変換できる稼働状態かどうか
     var isActive: Bool {
         tapState == .running && isEnabled
+    }
+
+    /// 起動時に未許可・エラーだった際、アプリ独自のオンボーディングウィンドウを自動表示すべきか
+    var shouldShowOnboardingOnLaunch: Bool {
+        switch tapState {
+        case .failed:
+            return true
+        case .waitingForPermission:
+            // macOS 27.3以降では OS 標準の権限ダイアログが表示されないため必ず案内ウィンドウを出す。
+            // それ以前の macOS でも、自動リセット失敗時や部分許可時は手動手順を案内するため表示する。
+            return permissionModel.requiresManualOnboarding
+                || stalePermissionResetFailed
+                || hasScopedPermissionOnly
+        case .running, .stopped, .relaunching:
+            return false
+        }
     }
     private var ng: Naginata
     private var pressedKeys: Set<Int> = []
@@ -142,29 +235,34 @@ class KeyRemapper {
         guard eventTap == nil else { return }
 
         // 権限がない状態で CGEvent.tapCreate を呼ぶと TCC 状態が不整合になりやすいため、
-        // 先にアクセシビリティ権限を確認する。
+        // 先に権限（macOS 27.3以降は Mac 全体の制御権限）を確認する。
         if isAccessibilityTrustedProvider() {
+            hasScopedPermissionOnly = false
             stopPermissionPolling()
             activateEventTap()
             return
         }
 
+        let scopedOnly = permissionModel.requiresManualOnboarding && isAnyAccessibilityTrustedProvider()
+        hasScopedPermissionOnly = scopedOnly
         tapState = .waitingForPermission
 
         // 以前稼働していたのに未許可になっている場合は、バージョンアップ等による
         // 古い TCC エントリ（見た目はオンでも無効な状態）が残っている可能性が高い。
         // 先に古いエントリをリセットしてからプロンプトを出すことで、新しいバイナリを
         // システム設定の一覧にクリーンに再登録する。
-        if !hasAttemptedStalePermissionReset && hasPreviousTrustedSessionProvider() {
+        // （macOS 27.3で一部アプリのみ許可されている場合はユーザー操作中なので自動リセットしない）
+        if !scopedOnly && !hasAttemptedStalePermissionReset && hasPreviousTrustedSessionProvider() {
             hasAttemptedStalePermissionReset = true
             stalePermissionResetFailed = !resetAccessibilityPermissionProvider()
         }
 
-        // 初回のみプロンプト API を呼ぶことで、システム設定の「アクセシビリティ」一覧に
-        // Benkei2 を自動登録させる（すでに許可されていれば即座にタップ作成へ進む）。
+        // 初回のみプロンプト API を呼ぶことで、macOS 27.2以前はダイアログ表示＆一覧登録、
+        // macOS 27.3以降は「最近の要求」への登録を行う（すでに許可されていれば即座にタップ作成へ進む）。
         if !hasPromptedAccessibility {
             hasPromptedAccessibility = true
             if promptAccessibilityProvider() {
+                hasScopedPermissionOnly = false
                 stopPermissionPolling()
                 activateEventTap()
                 return
@@ -182,13 +280,14 @@ class KeyRemapper {
         start()
     }
 
-    /// 古いアクセシビリティ権限エントリをリセットして再登録を促す
+    /// 古い権限エントリをリセットして再登録を促す
     @discardableResult
     func resetPermissionAndRetry() -> Bool {
         stopPermissionPolling()
         let succeeded = resetAccessibilityPermissionProvider()
         hasAttemptedStalePermissionReset = true
         stalePermissionResetFailed = !succeeded
+        hasScopedPermissionOnly = false
         hasPromptedAccessibility = false
         tapRetryCount = 0
         isRelaunchedAfterPermission = false
@@ -215,13 +314,29 @@ class KeyRemapper {
         }
     }
 
-    /// システム設定の「プライバシーとセキュリティ > アクセシビリティ」を開く
+    /// システム設定の該当権限画面を開く
+    /// （macOS 26以前: アクセシビリティ / macOS 27.0〜27.2: デバイスの制御とデータへのアクセス / macOS 27.3以降: システムとアプリの保護の上書き）
     func openAccessibilitySettings() {
-        if !hasPromptedAccessibility {
+        if permissionModel.requiresManualOnboarding {
+            // macOS 27.3以降では OS 標準ダイアログは表示されないが、システム設定の「+」メニューの
+            // 「最近の要求」に Benkei2 を表示させるため、設定を開くタイミングでもリクエストを登録する。
             hasPromptedAccessibility = true
             _ = promptAccessibilityProvider()
+            _ = openURLProvider(Self.accessibilitySettingsURL)
+            if settingsRepromptDelay > 0 {
+                // SecurityPrivacyExtension が開いた後に再登録することで「最近の要求」への反映漏れを防ぐ
+                DispatchQueue.main.asyncAfter(deadline: .now() + settingsRepromptDelay) { [weak self] in
+                    guard let self = self, self.tapState == .waitingForPermission else { return }
+                    _ = self.promptAccessibilityProvider()
+                }
+            }
+        } else {
+            if !hasPromptedAccessibility {
+                hasPromptedAccessibility = true
+                _ = promptAccessibilityProvider()
+            }
+            _ = openURLProvider(Self.accessibilitySettingsURL)
         }
-        NSWorkspace.shared.open(Self.accessibilitySettingsURL)
     }
 
     private func startPermissionPolling() {
@@ -245,9 +360,12 @@ class KeyRemapper {
             return
         }
         if isAccessibilityTrustedProvider() {
+            hasScopedPermissionOnly = false
             stopPermissionPolling()
             tapRetryCount = 0
             activateEventTap()
+        } else {
+            hasScopedPermissionOnly = permissionModel.requiresManualOnboarding && isAnyAccessibilityTrustedProvider()
         }
     }
 
@@ -261,6 +379,7 @@ class KeyRemapper {
             CGEvent.tapEnable(tap: createdTap, enable: true)
             tapRetryCount = 0
             stalePermissionResetFailed = false
+            hasScopedPermissionOnly = false
             markTrustedSessionProvider()
             tapState = .running
             return
