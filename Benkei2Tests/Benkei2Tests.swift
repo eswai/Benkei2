@@ -528,4 +528,122 @@ struct Benkei2Tests {
             #expect(option == nil)
         }
     }
+
+    // MARK: - 固有名詞カスタマイズ（koyumeishi.yaml）
+
+    private static func makeTestKoyumeishiStore() throws -> (KoyumeishiStore, URL) {
+        let bundle = Bundle(for: Naginata.self)
+        let basePath = try #require(bundle.path(forResource: "Naginata", ofType: "yaml"))
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Benkei2KoyumeishiTests_\(UUID().uuidString)", isDirectory: true)
+        let fileURL = tempDir.appendingPathComponent("koyumeishi.yaml")
+        let store = KoyumeishiStore(fileURL: fileURL, baseNaginataPath: basePath)
+        return (store, tempDir)
+    }
+
+    @Test func testKoyumeishiDefaultsExtractedFromBundledNaginata() async throws {
+        let (store, tempDir) = try Self.makeTestKoyumeishiStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let defaults = store.loadDefaultValues()
+        #expect(defaults[KoyumeishiKeySlot(tab: .ui, keyName: "W", displayLabel: "W")] == "狂天寺")
+        #expect(defaults[KoyumeishiKeySlot(tab: .ui, keyName: "X", displayLabel: "X")] == "ヒロシ")
+        #expect(defaults[KoyumeishiKeySlot(tab: .er, keyName: "P", displayLabel: "P")] == "ユカ")
+        #expect(defaults[KoyumeishiKeySlot(tab: .er, keyName: "N", displayLabel: "N")] == "田中")
+        #expect(defaults[KoyumeishiKeySlot(tab: .ui, keyName: "Q", displayLabel: "Q")] == nil)
+    }
+
+    @Test func testKoyumeishiSaveAndMergeOverridesDefaultsAndClearsRemovedKeys() async throws {
+        let (store, tempDir) = try Self.makeTestKoyumeishiStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let uiQ = KoyumeishiKeySlot(tab: .ui, keyName: "Q", displayLabel: "Q")
+        let erSemicolon = KoyumeishiKeySlot(tab: .er, keyName: "Semicolon", displayLabel: ";")
+        let erSlash = KoyumeishiKeySlot(tab: .er, keyName: "Slash", displayLabel: "/")
+
+        try store.save(values: [
+            uiQ: "東京",
+            erSemicolon: "大阪",
+            erSlash: "京都"
+        ])
+
+        // Naginata.yaml と同一形式としてデコードできる
+        let savedCommands = try #require(NaginataReader.readNaginataFile(path: store.fileURL.path))
+        #expect(savedCommands.count == 3)
+
+        let current = store.loadCurrentValues()
+        #expect(current[uiQ] == "東京")
+        #expect(current[erSemicolon] == "大阪")
+        #expect(current[erSlash] == "京都")
+        // 保存時に空欄だった初期値（UI+W=狂天寺）は復活しない
+        #expect(current[KoyumeishiKeySlot(tab: .ui, keyName: "W", displayLabel: "W")] == nil)
+
+        // マージ済み Naginata でカスタム固有名詞が出力され、通常のかな入力も維持される
+        let ng = try #require(store.loadMergedNaginata())
+        #expect(chord(ng, [kVK_ANSI_U, kVK_ANSI_I, kVK_ANSI_Q]) == [["character": "東京"]])
+        #expect(chord(ng, [kVK_ANSI_E, kVK_ANSI_R, kVK_ANSI_Semicolon]) == [["character": "大阪"]])
+        #expect(chord(ng, [kVK_ANSI_E, kVK_ANSI_R, kVK_ANSI_Slash]) == [["character": "京都"]])
+        #expect(chord(ng, [kVK_ANSI_U, kVK_ANSI_I, kVK_ANSI_W]) != [["character": "狂天寺"]])
+        #expect(tap(ng, kVK_ANSI_J) == [["tap": "A"]])
+    }
+
+    @Test func testKoyumeishiResetRestoresBundledDefaults() async throws {
+        let (store, tempDir) = try Self.makeTestKoyumeishiStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let uiQ = KoyumeishiKeySlot(tab: .ui, keyName: "Q", displayLabel: "Q")
+        try store.save(values: [uiQ: "カスタム"])
+        #expect(FileManager.default.fileExists(atPath: store.fileURL.path))
+
+        try store.resetToDefaults()
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL.path))
+
+        let current = store.loadCurrentValues()
+        #expect(current[uiQ] == nil)
+        #expect(current[KoyumeishiKeySlot(tab: .ui, keyName: "W", displayLabel: "W")] == "狂天寺")
+        #expect(current[KoyumeishiKeySlot(tab: .er, keyName: "P", displayLabel: "P")] == "ユカ")
+
+        let ng = try #require(store.loadMergedNaginata())
+        #expect(chord(ng, [kVK_ANSI_U, kVK_ANSI_I, kVK_ANSI_W]) == [["character": "狂天寺"]])
+    }
+
+    @Test func testKoyumeishiCorruptedYamlFallsBackToDefaults() async throws {
+        let (store, tempDir) = try Self.makeTestKoyumeishiStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try "invalid: [yaml".write(to: store.fileURL, atomically: true, encoding: .utf8)
+
+        let current = store.loadCurrentValues()
+        #expect(current[KoyumeishiKeySlot(tab: .ui, keyName: "W", displayLabel: "W")] == "狂天寺")
+
+        let ng = try #require(store.loadMergedNaginata())
+        #expect(chord(ng, [kVK_ANSI_U, kVK_ANSI_I, kVK_ANSI_W]) == [["character": "狂天寺"]])
+    }
+
+    @Test func testKoyumeishiViewModelSaveAndReset() async throws {
+        let (store, tempDir) = try Self.makeTestKoyumeishiStore()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var reloadCount = 0
+        let vm = KoyumeishiViewModel(store: store, onReload: { reloadCount += 1 })
+
+        let uiQ = KoyumeishiKeySlot(tab: .ui, keyName: "Q", displayLabel: "Q")
+        let uiW = KoyumeishiKeySlot(tab: .ui, keyName: "W", displayLabel: "W")
+        #expect(vm.values[uiW] == "狂天寺")
+
+        vm.values[uiQ] = "弁慶"
+        vm.values[uiW] = ""
+        #expect(vm.save())
+        #expect(reloadCount == 1)
+
+        vm.reloadFromDisk()
+        #expect(vm.values[uiQ] == "弁慶")
+        #expect(vm.values[uiW] == nil)
+
+        #expect(vm.resetToDefaults())
+        #expect(reloadCount == 2)
+        #expect(vm.values[uiQ] == nil)
+        #expect(vm.values[uiW] == "狂天寺")
+    }
 }

@@ -25,24 +25,19 @@ class Naginata {
         self.NGDIC = []
     }
 
-    init?(filePath: String) {
+    init(commands: [NaginataCommand]) {
+        self.NGDIC = commands.map { command in
+            (Set(command.mae), Set(command.douji), command.type)
+        }
+    }
+
+    convenience init?(filePath: String) {
         guard let commands = NaginataReader.readNaginataFile(path: filePath) else {
             print("Failed to read Naginata configuration file")
             return nil
         }
-        
-        // コマンドから変換辞書を構築
-        var dictionary: [(Set<Int>, Set<Int>, [[String: String]])] = []
-        
-        for command in commands {
-            let mae = Set(command.mae)
-            let douji = Set(command.douji)
-            let type = command.type
-            
-            dictionary.append((mae, douji, type))
-        }
-        
-        self.NGDIC = dictionary
+
+        self.init(commands: commands)
     }
 
     func reset() {
@@ -214,7 +209,12 @@ class Naginata {
                 case 2:
                     // 2, 0
                     if k.0 == Set(keys) {
-                        noc += 1
+                        // 3キー目（douji）を押す前に前置2キーだけで確定しない
+                        if !k.1.isEmpty {
+                            noc += 2
+                        } else {
+                            noc += 1
+                        }
                     }
                     // 1, 1
                     if k.0 == Set(keys[0..<1]) && k.1.isSuperset(of: Set(keys[1...])) {

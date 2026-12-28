@@ -45,6 +45,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var toggleMenuItem: NSMenuItem?
     private var launchAtLoginMenuItem: NSMenuItem?
     private let onboardingWindowController = OnboardingWindowController()
+    private let koyumeishiWindowController = KoyumeishiWindowController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -73,6 +74,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openPermissionSetup() {
         onboardingWindowController.show()
+    }
+
+    @objc func openKoyumeishiEditor() {
+        koyumeishiWindowController.show()
     }
 
     @objc func toggleLaunchAtLogin() {
@@ -115,6 +120,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.target = self
         toggleMenuItem = toggleItem
         menu.addItem(toggleItem)
+
+        let koyumeishiItem = NSMenuItem(title: "固有名詞の編集…", action: #selector(openKoyumeishiEditor), keyEquivalent: "")
+        koyumeishiItem.target = self
+        menu.addItem(koyumeishiItem)
 
         let launchItem = NSMenuItem(title: "ログイン時に起動", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         launchItem.target = self

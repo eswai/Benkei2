@@ -206,14 +206,23 @@ class KeyRemapper {
     }
 
     private static func loadNaginata() -> Naginata {
-        if let bundlePath = Bundle.main.path(forResource: "Naginata", ofType: "yaml"),
-           let naginata = Naginata(filePath: bundlePath) {
+        if let naginata = KoyumeishiStore.shared.loadMergedNaginata() {
             return naginata
         }
 
         // 同梱の設定が読めない = ビルド不良。クラッシュさせず理由を伝えて終了する。
         DispatchQueue.main.async { KeyRemapper.showConfigErrorAlert() }
         return Naginata()
+    }
+
+    /// 固有名詞設定の変更・リセット後に変換辞書を再読み込みして即時反映する
+    func reloadNaginata(using store: KoyumeishiStore = .shared) {
+        guard let naginata = store.loadMergedNaginata() else {
+            NSLog("Failed to reload Naginata configuration.")
+            return
+        }
+        resetAllState()
+        self.ng = naginata
     }
 
     private static func showConfigErrorAlert() {
