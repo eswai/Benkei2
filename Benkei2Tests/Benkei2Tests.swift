@@ -517,4 +517,15 @@ struct Benkei2Tests {
         #expect(promptCount == 2)
         #expect(openedURLs == [KeyRemapper.accessibilitySettingsURL])
     }
+
+    @Test func testResolveAllApplicationsTrustedOptionOnMacOS27_3() async throws {
+        let option = KeyRemapper.resolveAllApplicationsTrustedOption()
+        if #available(macOS 27.3, *) {
+            let resolved = try #require(option, "macOS 27.3以降では dlsym で定数を解決できるはず")
+            #expect(!resolved.key.isEmpty)
+            #expect(!resolved.value.isEmpty)
+        } else {
+            #expect(option == nil)
+        }
+    }
 }

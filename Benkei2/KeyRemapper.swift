@@ -79,14 +79,26 @@ class KeyRemapper {
     var settingsRepromptDelay: TimeInterval = 0.5
     var permissionModel: AccessibilityPermissionModel = .current
 
+    /// macOS 27.3 SDK で追加された AXIsProcessTrustedWithOptions 用の定数を実行時に解決する。
+    /// 旧 SDK（Xcode 26.x 等）のビルド環境でもコンパイルできるよう、シンボルを dlsym で動的に取得する。
+    static func resolveAllApplicationsTrustedOption() -> (key: String, value: String)? {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let keySym = dlsym(rtldDefault, "kAXTrustedCheckOptionTargetBundleIdentifier"),
+              let valueSym = dlsym(rtldDefault, "kAXTrustedCheckTargetAllApplications"),
+              let key = keySym.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee?.takeUnretainedValue() as String?,
+              let value = valueSym.assumingMemoryBound(to: Unmanaged<CFString>?.self).pointee?.takeUnretainedValue() as String? else {
+            return nil
+        }
+        return (key, value)
+    }
+
     /// テスト用に差し替え可能なシステム依存
     /// macOS 27.3以降では「アプリを選択」だけの部分許可でも AXIsProcessTrusted() が true を返すため、
     /// CGEventTap に必要な全体許可（システム保護を上書き）を明示的に確認する。
     var isAccessibilityTrustedProvider: () -> Bool = {
-        if #available(macOS 27.3, *) {
-            let options: [String: Any] = [
-                kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications as String
-            ]
+        if #available(macOS 27.3, *),
+           let option = KeyRemapper.resolveAllApplicationsTrustedOption() {
+            let options: [String: Any] = [option.key: option.value]
             return AXIsProcessTrustedWithOptions(options as CFDictionary)
         }
         return AXIsProcessTrusted()
@@ -96,10 +108,10 @@ class KeyRemapper {
     var promptAccessibilityProvider: () -> Bool = {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         if #available(macOS 27.3, *) {
-            let options: [String: Any] = [
-                promptKey: true,
-                kAXTrustedCheckOptionTargetBundleIdentifier as String: kAXTrustedCheckTargetAllApplications as String
-            ]
+            var options: [String: Any] = [promptKey: true]
+            if let option = KeyRemapper.resolveAllApplicationsTrustedOption() {
+                options[option.key] = option.value
+            }
             let trusted = AXIsProcessTrustedWithOptions(options as CFDictionary)
             if !trusted {
                 // macOS 27.3ではダイアログは出ないが、PostEvent 要求も合わせて登録することで
